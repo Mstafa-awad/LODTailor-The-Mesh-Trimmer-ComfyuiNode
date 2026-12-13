@@ -1011,11 +1011,20 @@ class LODTailorTheMeshTrimmer:
                 )
 
             if process.returncode != 0 or not processed_path.exists():
-                print("[LODsmith Decimator] Blender failed.")
+                print(
+                    f"[LODsmith Decimator] Blender failed (exit code {process.returncode})."
+                )
+                if process.returncode in (-9, 137):
+                    print(
+                        "[LODsmith Decimator] Blender was terminated by SIGKILL "
+                        "(likely out of memory). Lower the input mesh resolution "
+                        "or free system RAM."
+                    )
                 print(process.stdout or "")
                 print(process.stderr or "")
                 raise RuntimeError(
-                    "LODsmith decimation failed. Check the ComfyUI console for the Blender log."
+                    f"LODsmith decimation failed (Blender exit code {process.returncode}). "
+                    "Check the ComfyUI console for the Blender log."
                 )
 
             output_mesh = _make_output_mesh(mesh, processed_path)

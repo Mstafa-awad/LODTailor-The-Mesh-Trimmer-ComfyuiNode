@@ -46,49 +46,108 @@ def parse_args():
 
 
 # ------------------------------------------------------------------ analysis
-def _read_mesh_arrays(obj):
-    me = obj.data
+def _edge_stats_from_loops(me):
+    """Low-memory fallback using loop vertex indices when edge_index is unavailable."""
     nv, nf, nl = len(me.vertices), len(me.polygons), len(me.loops)
+    if nl == 0 or nf == 0:
+        return 0, 0
 
-    co = np.empty(nv * 3, dtype=np.float32)
-    me.vertices.foreach_get("co", co)
-
-    loop_vert = np.empty(nl, dtype=np.int64)
+    loop_vert = np.empty(nl, dtype=np.int32)
     me.loops.foreach_get("vertex_index", loop_vert)
-
-    loop_start = np.empty(nf, dtype=np.int64)
+    loop_start = np.empty(nf, dtype=np.int32)
     me.polygons.foreach_get("loop_start", loop_start)
-
-    loop_total = np.empty(nf, dtype=np.int64)
+    loop_total = np.empty(nf, dtype=np.int32)
     me.polygons.foreach_get("loop_total", loop_total)
 
-    return me, co.reshape(nv, 3), loop_vert, loop_start, loop_total
+    keys = np.empty(nl, dtype=np.uint64)
+    out_n = 0
+    chunk_faces = 1_000_000
+    for f0 in range(0, nf, chunk_faces):
+        f1 = min(nf, f0 + chunk_faces)
+        ls = loop_start[f0:f1]
+        lt = loop_total[f0:f1]
+        total_loops = int(lt.sum())
+        if total_loops == 0:
+            continue
+        if np.all(lt == 3):
+            # Fast triangle path (avoids per-loop repeat/modulo allocations).
+            base = int(ls[0])
+            if int(ls[-1]) + 3 == base + total_loops and np.array_equal(ls, np.arange(base, base + total_loops, 3, dtype=np.int32)):
+                tris = loop_vert[base:base + total_loops].reshape(-1, 3)
+            else:
+                idx = ls[:, None] + np.arange(3, dtype=np.int32)[None, :]
+                tris = loop_vert[idx]
+            a = np.concatenate((tris[:, 0], tris[:, 1], tris[:, 2]))
+            b = np.concatenate((tris[:, 1], tris[:, 2], tris[:, 0]))
+        else:
+            fid = np.repeat(np.arange(f1 - f0, dtype=np.int32), lt)
+            lstart = ls[fid]
+            ltot = lt[fid]
+            # Per-face local loop offset 0..lt-1
+            offsets = np.arange(total_loops, dtype=np.int32)
+            # Compute cumulative starts inside this chunk
+            cstarts = np.empty(f1 - f0, dtype=np.int32)
+            cstarts[0] = 0
+            if f1 - f0 > 1:
+                np.cumsum(lt[:-1], out=cstarts[1:])
+            local = offsets - cstarts[fid]
+            a = loop_vert[lstart + local]
+            b = loop_vert[lstart + ((local + 1) % ltot)]
+
+        keep = a != b
+        if not np.all(keep):
+            a = a[keep]
+            b = b[keep]
+        lo = np.minimum(a, b).astype(np.uint64)
+        hi = np.maximum(a, b).astype(np.uint64)
+        n = len(lo)
+        keys[out_n:out_n + n] = (lo << np.uint64(32)) | hi
+        out_n += n
+
+    del loop_vert, loop_start, loop_total
+    if out_n == 0:
+        return 0, 0
+    keys = keys[:out_n]
+    keys.sort()
+
+    diff = keys[1:] != keys[:-1]
+    change_idx = np.flatnonzero(diff)
+    del diff, keys
+    if len(change_idx) == 0:
+        # All edges identical
+        return (1, 0) if out_n == 1 else (0, 1 if out_n > 2 else 0)
+    starts = np.empty(len(change_idx) + 1, dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = change_idx + 1
+    ends = np.empty(len(change_idx) + 1, dtype=np.int64)
+    ends[:-1] = change_idx + 1
+    ends[-1] = out_n
+    counts = ends - starts
+    boundary = int(np.count_nonzero(counts == 1))
+    nonmanifold = int(np.count_nonzero(counts > 2))
+    return boundary, nonmanifold
 
 
 def _edge_stats(obj):
     """Return (boundary_edges, non_manifold_edges). Watertight == (0, 0)."""
-    me, co, loop_vert, loop_start, loop_total = _read_mesh_arrays(obj)
+    me = obj.data
+    nl = len(me.loops)
+    if nl == 0 or len(me.polygons) == 0:
+        return 0, 0
 
-    nv = len(co)
-    idx = np.arange(len(loop_vert))
+    ne = len(me.edges)
+    if ne > 0:
+        loop_edge = np.empty(nl, dtype=np.int32)
+        me.loops.foreach_get("edge_index", loop_edge)
+        if int(loop_edge.min()) >= 0 and int(loop_edge.max()) < ne:
+            counts = np.bincount(loop_edge, minlength=ne)
+            del loop_edge
+            boundary = int(np.count_nonzero(counts == 1))
+            nonmanifold = int(np.count_nonzero(counts > 2))
+            return boundary, nonmanifold
+        del loop_edge
 
-    face_id = np.repeat(np.arange(len(loop_start)), loop_total)
-    local = idx - loop_start[face_id]
-    nxt = loop_start[face_id] + ((local + 1) % loop_total[face_id])
-
-    a, b = loop_vert[idx], loop_vert[nxt]
-
-    keep = a != b
-    lo = np.minimum(a, b)[keep]
-    hi = np.maximum(a, b)[keep]
-
-    keys = lo * np.int64(nv) + hi
-    _, counts = np.unique(keys, return_counts=True)
-
-    boundary = int(np.count_nonzero(counts == 1))
-    nonmanifold = int(np.count_nonzero(counts > 2))
-
-    return boundary, nonmanifold
+    return _edge_stats_from_loops(me)
 
 
 # ------------------------------------------------------------------ editing
